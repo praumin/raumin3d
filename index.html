@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Raumin 3D</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Raumin 3D">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#c2410c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root { --bg: #f4f1ec; --panel: #fff; --line: #e2ddd5; --text: #1f1d1a; --muted: #77716a; --accent: #c2410c; --accent-soft: #fde7da; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.4 -apple-system, "Segoe UI", sans-serif; -webkit-user-select: none; user-select: none; }
+  #home { max-width: 760px; margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) 18px 30px; }
+  .top { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
+  .top img { width: 52px; height: 52px; border-radius: 12px; }
+  .top h1 { margin: 0; font-size: 22px; }
+  .top .sub { color: var(--muted); font-size: 13px; }
+  .open { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; padding: 16px; border: 2px dashed var(--accent); border-radius: 12px; background: var(--accent-soft); color: var(--accent); font-size: 17px; font-weight: 600; cursor: pointer; }
+  .open input { display: none; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 26px 0 8px; }
+  .plan { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 12px 12px 14px; margin-bottom: 8px; cursor: pointer; }
+  .plan:active { background: var(--accent-soft); }
+  .plan .t { flex: 1; min-width: 0; }
+  .plan .n { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plan .d { color: var(--muted); font-size: 12px; }
+  .plan button { border: 1px solid var(--line); background: #fff; color: var(--muted); border-radius: 8px; padding: 8px 11px; font-size: 14px; }
+  .empty, .hint { color: var(--muted); font-size: 13px; }
+  .hint { margin-top: 26px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .hint b { color: var(--text); }
+  #busy { position: fixed; inset: 0; background: rgba(244,241,236,.85); display: none; align-items: center; justify-content: center; font-size: 17px; z-index: 20; }
+  #msg { color: #b91c1c; margin-top: 10px; font-size: 14px; }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: var(--bg); }
+  body.viewing #home { display: none; }
+  body.viewing #view { display: block; }
+</style>
+</head>
+<body>
+<div id="home">
+  <div class="top">
+    <img src="icon-180.png" alt="">
+    <div><h1>Raumin 3D</h1><div class="sub">3D-Werkpläne offline anschauen</div></div>
+  </div>
+  <label class="open">＋ Plan öffnen (_3D.html)<input type="file" id="file" accept=".html,.htm,text/html" multiple></label>
+  <div id="msg"></div>
+  <h2>Gespeicherte Pläne</h2>
+  <div id="list"></div>
+  <div class="hint">
+    <b>So geht's:</b> Am PC die DWG auf <b>DWG-zu-3D.cmd</b> ziehen. Die entstandene <b>…_3D.html</b> hier mit „Plan öffnen“ aus „Dateien“ oder OneDrive wählen.
+    Der Plan wird auf diesem Gerät gespeichert und ist danach auch ohne Internet hier aufrufbar. Pläne werden nicht hochgeladen.
+    <div id="ver" style="margin-top:8px"></div>
+  </div>
+</div>
+<iframe id="view" title="3D-Ansicht"></iframe>
+<div id="busy">Plan wird geladen …</div>
+
+<script>
+'use strict';
+const APP_VERSION = '2026-12-14 20:19:26';
+const $ = id => document.getElementById(id);
+const MARK = '<script id="model-data" type="application/json">';
+const END = '</' + 'script>';
+
+// ---------- Speicher (IndexedDB, bleibt auf dem Gerät)
+function db() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('raumin3d', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('plans', { keyPath: 'id' });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction('plans', mode), s = t.objectStore('plans');
+    const r = fn(s);
+    t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+}
+const allPlans = () => tx('readonly', s => s.getAll());
+const getPlan = id => tx('readonly', s => s.get(id));
+const putPlan = p => tx('readwrite', s => s.put(p));
+const delPlan = id => tx('readwrite', s => s.delete(id));
+
+// ---------- Liste
+const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB';
+const fmtDate = t => new Date(t).toLocaleDateString('de-CH', { day: '2-digit', month: '2-digit', year: 'numeric' });
+async function renderList() {
+  const plans = (await allPlans()).sort((a, b) => (b.opened || b.saved) - (a.opened || a.saved));
+  const list = $('list'); list.innerHTML = '';
+  if (!plans.length) { list.innerHTML = '<div class="empty">Noch keine Pläne gespeichert.</div>'; return; }
+  for (const p of plans) {
+    const el = document.createElement('div'); el.className = 'plan';
+    el.innerHTML = `<div class="t"><div class="n"></div><div class="d"></div></div><button title="Vom Gerät entfernen">Entfernen</button>`;
+    el.querySelector('.n').textContent = p.title;
+    el.querySelector('.d').textContent = [p.sub, fmtSize(p.size), 'auf iPad seit ' + fmtDate(p.saved)].filter(Boolean).join(' · ');
+    el.onclick = () => show(p.id);
+    el.querySelector('button').onclick = async e => {
+      e.stopPropagation();
+      if (!confirm(`„${p.title}“ von diesem Gerät entfernen?\n(Die Datei in OneDrive/Dateien bleibt.)`)) return;
+      await delPlan(p.id); renderList();
+    };
+    list.appendChild(el);
+  }
+}
+
+// ---------- Öffnen
+function extract(text) {
+  const i = text.indexOf(MARK); if (i < 0) return null;
+  const j = text.indexOf(END, i + MARK.length); if (j < 0) return null;
+  const json = text.slice(i + MARK.length, j).trim();
+  if (!json.startsWith('{')) return null;
+  // Planname aus den Modelldaten (meta.name = DWG-Name, meta.GEGENSTAND aus dem Schriftfeld)
+  let meta = {};
+  const mm = /"meta":(\{[^{}]*\})/.exec(json.slice(0, 20000));
+  try { if (mm) meta = JSON.parse(mm[1]); } catch (e) { }
+  return { json, title: meta.name || '', sub: [meta.GEGENSTAND, meta.erstellt && 'exportiert ' + meta.erstellt].filter(Boolean).join(' · ') };
+}
+$('file').onchange = async e => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  $('msg').textContent = ''; busy(true);
+  let last = null; const bad = [];
+  try {
+    for (const f of files) {
+      const x = extract(await f.text());
+      if (!x) { bad.push(f.name); continue; }
+      const id = f.name.replace(/\.html?$/i, '');
+      await putPlan({ id, title: x.title || id.replace(/_3D$/i, ''), sub: x.sub, data: x.json, size: f.size, saved: Date.now(), opened: Date.now() });
+      last = id;
+    }
+  } catch (err) { $('msg').textContent = 'Speichern fehlgeschlagen: ' + err.message; }
+  busy(false);
+  if (bad.length) $('msg').textContent = `Kein 3D-Plan (keine Modelldaten): ${bad.join(', ')}. Bitte die …_3D.html wählen.`;
+  await renderList();
+  if (last && files.length === 1) show(last);
+};
+
+// ---------- Anzeigen: Modelldaten in die aktuelle Viewer-Vorlage einsetzen
+let template = null, viewUrl = null;
+async function getTemplate() {
+  if (!template) { const r = await fetch('viewer.html'); if (!r.ok) throw new Error('viewer.html fehlt'); template = await r.text(); }
+  return template;
+}
+async function show(id) {
+  busy(true);
+  try {
+    const p = await getPlan(id); if (!p) return;
+    const t = await getTemplate();
+    const i = t.indexOf(MARK + END); if (i < 0) throw new Error('Platzhalter fehlt in viewer.html');
+    let html = t.slice(0, i) + MARK + p.data + END + t.slice(i + MARK.length + END.length);
+    // Zurück-Knopf in den Kopf des Viewers
+    html = html.replace('<button id="bSide"', () => '<button id="bHome" title="Zurück zur Planliste" onclick="parent.postMessage(\'raumin-home\', \'*\')">‹ Pläne</button><button id="bSide"');
+    if (viewUrl) URL.revokeObjectURL(viewUrl);
+    viewUrl = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    $('view').src = viewUrl;
+    document.body.classList.add('viewing');
+    document.title = p.title + ' – Raumin 3D';
+    p.opened = Date.now(); putPlan(p);
+  } catch (err) { $('msg').textContent = 'Öffnen fehlgeschlagen: ' + err.message; }
+  finally { busy(false); }
+}
+function home() {
+  document.body.classList.remove('viewing');
+  $('view').src = 'about:blank';
+  if (viewUrl) { URL.revokeObjectURL(viewUrl); viewUrl = null; }
+  document.title = 'Raumin 3D';
+  renderList();
+}
+window.addEventListener('message', e => { if (e.data === 'raumin-home') home(); });
+function busy(on) { $('busy').style.display = on ? 'flex' : 'none'; }
+
+// ---------- Offline: Service Worker, Speicher nicht automatisch löschen
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(err => console.warn('Service Worker:', err));
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+$('ver').textContent = 'Version ' + APP_VERSION;
+renderList();
+window.__app = { extract, show, home, allPlans, putPlan };
+</script>
+</body>
+</html>
